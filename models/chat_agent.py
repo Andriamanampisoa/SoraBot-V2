@@ -32,6 +32,7 @@ from models.token_store import TokenStore
 from models.discord_event_tools import (
     describe_missing_fields,
     format_event_summary,
+    format_now_for_prompt,
     is_event_ready,
     missing_event_fields,
     normalize_event_payload,
@@ -173,6 +174,7 @@ class DiscordChatAgent:
             message,
             conversation_history,
             api_key=state.get("api_key"),
+            environment_context=state.get("environment_context", ""),
         )
         request_type = llm_intent.get("request_type")
         event_draft = normalize_event_payload(llm_intent.get("event") or {})
@@ -659,9 +661,7 @@ class DiscordChatAgent:
         conversation_history = state.get("conversation_history", [])
 
         research_notes = ""
-        did_research_this_turn = False
         if request_type == "research_event" or event_draft.get("needs_research"):
-            did_research_this_turn = True
             query = event_draft.get("research_query") or event_draft.get("name") or message
             research_notes = search_web(query)
             researched = self._extract_event_from_research(
@@ -682,12 +682,9 @@ class DiscordChatAgent:
         missing = missing_event_fields(event_draft)
         pending_event: dict = {}
 
-        # After research, always propose first and wait for explicit confirmation.
-        # Immediate creation is only for create requests that already had full details.
+        # Always propose first; create only after an explicit confirmation turn.
         should_create = is_event_ready(event_draft) and (
-            request_type == "confirm_discord_event"
-            or event_draft.get("confirmed")
-            or (request_type == "create_discord_event" and not did_research_this_turn)
+            request_type == "confirm_discord_event" or event_draft.get("confirmed")
         )
 
         if should_create:
@@ -706,7 +703,7 @@ class DiscordChatAgent:
             )
         elif is_event_ready(event_draft):
             execution_log = (
-                "Research complete. Event proposal ready, waiting for confirmation.\n"
+                "Event proposal ready, waiting for confirmation.\n"
                 f"{format_event_summary(event_draft)}"
             )
             if research_notes:
@@ -738,6 +735,7 @@ class DiscordChatAgent:
         """
         Use the LLM to turn web research notes into a structured event draft.
         """
+        now_label = format_now_for_prompt()
         prompt = [
             {
                 "role": "system",
@@ -754,8 +752,11 @@ class DiscordChatAgent:
                     '"channel_id":null,'
                     '"confirmed":false'
                     "}. "
+                    f"Horloge de référence (Europe/Paris): {now_label}. "
                     "Fuseau horaire par défaut: Europe/Paris. "
-                    "Si l'année n'est pas claire, préfère l'occurrence la plus proche dans le futur. "
+                    "Si l'année n'est pas claire, préfère l'occurrence la plus proche dans le futur "
+                    "par rapport à cette horloge. "
+                    "Ne renvoie jamais une date déjà passée. "
                     "Pour un lieu physique, entity_type=external. "
                     "Si la recherche web a échoué, tu peux utiliser tes connaissances avec prudence; "
                     "mets null dès qu'une info n'est pas fiable."
@@ -783,6 +784,7 @@ class DiscordChatAgent:
         Recover an event draft previously proposed in the conversation.
         """
         history_text = self._format_history_context(conversation_history) or "(vide)"
+        now_label = format_now_for_prompt()
         prompt = [
             {
                 "role": "system",
@@ -797,7 +799,10 @@ class DiscordChatAgent:
                     '"entity_type":"external|voice|stage",'
                     '"location":"string|null",'
                     '"channel_id":null'
-                    "}."
+                    "}. "
+                    f"Horloge de référence (Europe/Paris): {now_label}. "
+                    "Convertis les dates affichées en ISO-8601 Europe/Paris. "
+                    "Si la date proposée est déjà passée, mets start_time/end_time à null."
                 ),
             },
             {"role": "user", "content": history_text},
@@ -976,12 +981,15 @@ class DiscordChatAgent:
                     "Tu es SoraBot, capable de créer des événements Discord planifiés. "
                     "Réponds en français, clairement et brièvement. "
                     "Si des champs manquent, pose uniquement les questions nécessaires. "
-                    "Si une recherche a produit une proposition complète mais non confirmée, "
+                    "Si le draft a une date passée ou invalide, redemande clairement "
+                    "la date/heure (ex: demain à 18h) sans inventer d'année. "
+                    "Si une proposition est complète mais non confirmée, "
                     "présente le résumé sous le titre 'Événement proposé' et demande confirmation. "
                     "Si la création est imminente (pending), confirme ce qui va être créé "
                     "sans inventer d'URL Discord. "
                     "Ne prétends jamais qu'un événement a déjà été créé côté Discord "
                     "si 'Création imminente' vaut non. "
+                    f"Horloge de référence (Europe/Paris): {format_now_for_prompt()}. "
                     f"{SELF_AWARENESS_INSTRUCTIONS}"
                 ),
             },
@@ -1046,6 +1054,7 @@ class DiscordChatAgent:
         message: str,
         conversation_history: list[dict] | None = None,
         api_key: str | None = None,
+        environment_context: str = "",
     ) -> dict:
         """
         Use the LLM to extract action parameters from free-form text, with conversation context.
@@ -1065,6 +1074,8 @@ class DiscordChatAgent:
             context_lines.append("\nCurrent request:")
 
         conversation_context = "\n".join(context_lines) if context_lines else ""
+        now_label = format_now_for_prompt()
+        env_block = self._format_environment_block(environment_context)
         prompt = [
             {
                 "role": "system",
@@ -1092,19 +1103,26 @@ class DiscordChatAgent:
                     '"confirmed":false'
                     "}"
                     "}. "
+                    f"Horloge de référence (Europe/Paris): {now_label}. "
                     "Règles événements: "
                     "- Si l'utilisateur veut créer un événement Discord planifié => create_discord_event. "
                     "- S'il demande seulement de trouver la date d'un événement réel => research_event. "
                     "- S'il demande de trouver la date ET de créer l'événement => create_discord_event avec needs_research=true (recherche puis proposition, création seulement après confirm_discord_event). "
                     "- S'il confirme une proposition précédente (oui/ok/vas-y/crée-le) => confirm_discord_event. "
                     "- Lieu physique => entity_type=external et renseigner location. "
-                    "- Dates relatives sans année: choisir la prochaine occurrence future, fuseau Europe/Paris. "
+                    "- Salon vocal/stage nommé (#meeting, etc.): entity_type=voice ou stage et "
+                    "renseigne channel_id avec l'ID numérique du contexte environnement. "
+                    "- Dates relatives (demain, ce soir, lundi prochain, dans 2h, etc.): "
+                    "résous-les STRICTEMENT par rapport à l'horloge de référence ci-dessus, fuseau Europe/Paris. "
+                    "- Exemple: si aujourd'hui est le 10 août 2026 et l'utilisateur dit 'demain à 18h', "
+                    "start_time doit être 2026-08-11T18:00:00+02:00 (ou le bon offset d'été/hiver). "
+                    "- Ne jamais inventer une année ancienne (ex: 2023) ni une date déjà passée. "
                     "- Si une valeur est inconnue, mets null."
                 ),
             },
             {
                 "role": "user",
-                "content": f"{conversation_context}\n{message}",
+                "content": f"{env_block}{conversation_context}\n{message}",
             },
         ]
 

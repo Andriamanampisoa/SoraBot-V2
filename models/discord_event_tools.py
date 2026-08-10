@@ -25,6 +25,53 @@ ENTITY_TYPE_STAGE = "stage"
 
 VALID_ENTITY_TYPES = {ENTITY_TYPE_EXTERNAL, ENTITY_TYPE_VOICE, ENTITY_TYPE_STAGE}
 
+# Discord rejects events that start too soon; keep a small buffer above "now".
+MIN_FUTURE_BUFFER = timedelta(minutes=2)
+
+
+def now_in_timezone(tz: ZoneInfo = DEFAULT_TIMEZONE) -> datetime:
+    """Return the current aware datetime in the given timezone."""
+    return datetime.now(tz)
+
+
+def format_now_for_prompt(tz: ZoneInfo = DEFAULT_TIMEZONE) -> str:
+    """
+    Human + ISO clock string for LLM prompts (relative dates like demain/aujourd'hui).
+    """
+    now = now_in_timezone(tz)
+    weekday = now.strftime("%A")
+    # Prefer French weekday/month labels for FR prompts.
+    weekdays_fr = {
+        "Monday": "lundi",
+        "Tuesday": "mardi",
+        "Wednesday": "mercredi",
+        "Thursday": "jeudi",
+        "Friday": "vendredi",
+        "Saturday": "samedi",
+        "Sunday": "dimanche",
+    }
+    months_fr = {
+        1: "janvier",
+        2: "février",
+        3: "mars",
+        4: "avril",
+        5: "mai",
+        6: "juin",
+        7: "juillet",
+        8: "août",
+        9: "septembre",
+        10: "octobre",
+        11: "novembre",
+        12: "décembre",
+    }
+    label = (
+        f"{weekdays_fr.get(weekday, weekday)} {now.day} "
+        f"{months_fr.get(now.month, now.strftime('%B'))} {now.year} "
+        f"à {now.strftime('%Hh%M')}"
+    )
+    return f"{label} ({now.isoformat()})"
+
+
 def parse_iso_datetime(value: Optional[str], *, assume_tz: ZoneInfo = DEFAULT_TIMEZONE) -> Optional[datetime]:
     """
     Parse an ISO-8601 datetime string into an aware datetime.
@@ -41,6 +88,42 @@ def parse_iso_datetime(value: Optional[str], *, assume_tz: ZoneInfo = DEFAULT_TI
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=assume_tz)
     return parsed
+
+
+def is_datetime_in_future(
+    value: datetime,
+    *,
+    now: Optional[datetime] = None,
+    buffer: timedelta = MIN_FUTURE_BUFFER,
+) -> bool:
+    """True when value is strictly after now + buffer."""
+    reference = now or now_in_timezone(value.tzinfo or DEFAULT_TIMEZONE)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=DEFAULT_TIMEZONE)
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=DEFAULT_TIMEZONE)
+    return value > reference + buffer
+
+
+def sanitize_event_times(payload: dict[str, Any]) -> dict[str, Any]:
+    """
+    Drop start/end times that are already in the past so the agent re-asks.
+    """
+    cleaned = dict(payload)
+    start = parse_iso_datetime(cleaned.get("start_time"))
+    end = parse_iso_datetime(cleaned.get("end_time"))
+    now = now_in_timezone()
+
+    if start is not None and not is_datetime_in_future(start, now=now):
+        cleaned["start_time"] = None
+        # End alone is meaningless without a valid start.
+        cleaned["end_time"] = None
+        return cleaned
+
+    if end is not None and not is_datetime_in_future(end, now=now):
+        cleaned["end_time"] = None
+
+    return cleaned
 
 
 def normalize_event_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
@@ -63,7 +146,7 @@ def normalize_event_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
     except (TypeError, ValueError):
         channel_id = None
 
-    return {
+    normalized = {
         "name": name,
         "description": description,
         "start_time": (payload.get("start_time") or "").strip() or None,
@@ -75,6 +158,7 @@ def normalize_event_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
         "needs_research": bool(payload.get("needs_research")),
         "research_query": (payload.get("research_query") or name or "").strip() or None,
     }
+    return sanitize_event_times(normalized)
 
 
 def missing_event_fields(payload: dict[str, Any]) -> list[str]:
@@ -84,20 +168,26 @@ def missing_event_fields(payload: dict[str, Any]) -> list[str]:
     missing: list[str] = []
     if not payload.get("name"):
         missing.append("name")
-    if not payload.get("start_time") or parse_iso_datetime(payload.get("start_time")) is None:
+
+    start = parse_iso_datetime(payload.get("start_time"))
+    if start is None:
         missing.append("start_time")
+    elif not is_datetime_in_future(start):
+        missing.append("start_time_in_future")
 
     entity_type = payload.get("entity_type") or ENTITY_TYPE_EXTERNAL
     if entity_type == ENTITY_TYPE_EXTERNAL:
         if not payload.get("location"):
             missing.append("location")
-        if not payload.get("end_time") or parse_iso_datetime(payload.get("end_time")) is None:
+        end = parse_iso_datetime(payload.get("end_time"))
+        if end is None:
             missing.append("end_time")
+        elif not is_datetime_in_future(end):
+            missing.append("end_time_in_future")
     elif entity_type in (ENTITY_TYPE_VOICE, ENTITY_TYPE_STAGE):
         if not payload.get("channel_id"):
             missing.append("channel_id")
 
-    start = parse_iso_datetime(payload.get("start_time"))
     end = parse_iso_datetime(payload.get("end_time"))
     if start and end and end <= start:
         missing.append("end_time_after_start")
@@ -119,7 +209,9 @@ def describe_missing_fields(missing: list[str]) -> str:
     labels = {
         "name": "event title",
         "start_time": "start date and time",
+        "start_time_in_future": "a start date/time in the future",
         "end_time": "end date and time",
+        "end_time_in_future": "an end date/time in the future",
         "location": "location (external event)",
         "channel_id": "Discord voice or stage channel",
         "end_time_after_start": "an end time after the start time",

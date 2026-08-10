@@ -20,7 +20,11 @@ from models.chat_agent import DiscordChatAgent
 from models.guild_config_store import GuildConfigStore
 from models.llm import LLMClient
 from models.token_store import TokenStore
-from models.discord_event_tools import parse_iso_datetime
+from models.discord_event_tools import (
+    format_now_for_prompt,
+    is_datetime_in_future,
+    parse_iso_datetime,
+)
 
 # Max replies we will send to other bots in a row (per channel) before requiring a human message.
 MAX_CONSECUTIVE_BOT_REPLIES = 3
@@ -230,6 +234,9 @@ class Sorabot(commands.Bot):
             f"ID Discord: {bot_user.id if bot_user else 'inconnu'}",
             f"Version: {self.version}",
             "Nature: bot Discord conversationnel et agent engineering/GitHub",
+            "",
+            "=== Horloge ===",
+            f"Maintenant (Europe/Paris): {format_now_for_prompt()}",
         ]
 
         guild = message.guild
@@ -334,8 +341,18 @@ class Sorabot(commands.Bot):
         start_time = parse_iso_datetime(payload.get("start_time"))
         if start_time is None:
             raise ValueError("Event start_time is invalid.")
+        if not is_datetime_in_future(start_time):
+            raise ValueError(
+                "Event start_time must be in the future "
+                f"(Europe/Paris now: {format_now_for_prompt()})."
+            )
 
         end_time = parse_iso_datetime(payload.get("end_time"))
+        if end_time is not None and not is_datetime_in_future(end_time):
+            raise ValueError("Event end_time must be in the future.")
+        if end_time is not None and end_time <= start_time:
+            raise ValueError("Event end_time must be after start_time.")
+
         entity_key = str(payload.get("entity_type") or "external").lower()
         entity_type = ENTITY_TYPE_MAP.get(entity_key, discord.EntityType.external)
         description = payload.get("description") or None
