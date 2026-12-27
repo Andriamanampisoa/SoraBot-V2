@@ -31,7 +31,7 @@ def _inspect_github_token(token: str) -> tuple[str, list[str]]:
         gh = Github(token)
         user = gh.get_user()
         login = user.login
-        # oauth_scopes is populated after an authenticated request
+        # oauth_scopes is populated after an authenticated request.
         scopes = list(gh.oauth_scopes or [])
         return login, scopes
     except GithubException as exc:

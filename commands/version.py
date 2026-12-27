@@ -2,7 +2,7 @@
 ## SORABOT, 2026
 ## version.py
 ## File description:
-## The "version" command to displays the bot's version.
+## The "version" command that displays the bot's version.
 ##
 
 import discord

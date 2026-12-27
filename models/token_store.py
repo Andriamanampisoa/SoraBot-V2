@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from models.json_storage import JsonStorageError, atomic_write_json, lock_for
 from models.token_encryption import TokenEncryption
 
 class TokenStore:
@@ -22,7 +23,7 @@ class TokenStore:
         self.store_dir = Path(store_dir)
         self.store_dir.mkdir(exist_ok=True)
         self.encryption = TokenEncryption()
-        self._cache = {}  # {user_id: token_data}
+        self._cache = {}  # user_id -> token payload
 
     def save_token(
         self,
@@ -35,22 +36,22 @@ class TokenStore:
         """Save an encrypted token for a user and service."""
         try:
             user_file = self.store_dir / f"{self._sanitize_user_id(user_id)}.json"
-            data = self._load_file(user_file)
-            encrypted_token = self.encryption.encrypt(token)
+            with lock_for(user_file):
+                data = self._load_file(user_file)
+                encrypted_token = self.encryption.encrypt(token)
 
-            if "services" not in data:
-                data["services"] = {}
+                if "services" not in data:
+                    data["services"] = {}
 
-            data["services"][service] = {
-                "token": encrypted_token,
-                "created_at": datetime.now().isoformat(),
-                "last_used": datetime.now().isoformat(),
-                "scopes": scopes or [],
-                "expires_at": expires_at,
-            }
+                data["services"][service] = {
+                    "token": encrypted_token,
+                    "created_at": datetime.now().isoformat(),
+                    "last_used": datetime.now().isoformat(),
+                    "scopes": scopes or [],
+                    "expires_at": expires_at,
+                }
 
-            with open(user_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
+                atomic_write_json(user_file, data)
 
             # Update cache
             self._cache[user_id] = data
@@ -91,8 +92,8 @@ class TokenStore:
             decrypted_token = self.encryption.decrypt(encrypted_token)
 
             service_data["last_used"] = datetime.now().isoformat()
-            with open(user_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
+            with lock_for(user_file):
+                atomic_write_json(user_file, data)
             return decrypted_token
 
         except Exception as e:
@@ -115,14 +116,14 @@ class TokenStore:
             if not user_file.exists():
                 return False
 
-            data = self._load_file(user_file)
-            if "services" in data and service in data["services"]:
-                del data["services"][service]
-                with open(user_file, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2)
-                if user_id in self._cache:
-                    del self._cache[user_id]
-                return True
+            with lock_for(user_file):
+                data = self._load_file(user_file)
+                if "services" in data and service in data["services"]:
+                    del data["services"][service]
+                    atomic_write_json(user_file, data)
+                    if user_id in self._cache:
+                        del self._cache[user_id]
+                    return True
             return False
 
         except Exception as e:
@@ -158,14 +159,18 @@ class TokenStore:
 
     def _load_file(self, file_path: Path) -> dict:
         """
-        Load JSON file, or return empty dict if not exists.
+        Load JSON file, or return an empty store if it does not exist.
+
+        A corrupted file raises instead of being treated as empty, so a later
+        write never wipes tokens that could not be read.
         """
         if file_path.exists():
             try:
                 with open(file_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except json.JSONDecodeError:
-                return {"services": {}}
+                    data = json.load(f)
+            except json.JSONDecodeError as exc:
+                raise JsonStorageError(f"Corrupted token file: {file_path.name}") from exc
+            return data if isinstance(data, dict) else {"services": {}}
         return {"services": {}}
 
     @staticmethod

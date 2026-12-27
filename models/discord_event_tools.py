@@ -36,11 +36,11 @@ def now_in_timezone(tz: ZoneInfo = DEFAULT_TIMEZONE) -> datetime:
 
 def format_now_for_prompt(tz: ZoneInfo = DEFAULT_TIMEZONE) -> str:
     """
-    Human + ISO clock string for LLM prompts (relative dates like demain/aujourd'hui).
+    Human + ISO clock string for LLM prompts (relative dates such as tomorrow/today).
     """
     now = now_in_timezone(tz)
     weekday = now.strftime("%A")
-    # Prefer French weekday/month labels for FR prompts.
+    # French weekday/month labels match the bot's French reply language.
     weekdays_fr = {
         "Monday": "lundi",
         "Tuesday": "mardi",

@@ -216,3 +216,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# SoraBot runtime data and secrets
+token_store.db
+*.db
+data/*.sqlite3
+data/grok_agents.json
+user_tokens/*.json
+conversation_memory/*.json

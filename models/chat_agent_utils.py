@@ -127,12 +127,12 @@ def format_pr_description(pr_data: dict, body: str) -> str:
     """
     lines = [
         f"PR #{pr_data.get('number')} - {pr_data.get('title')}",
-        f"Statut: {pr_data.get('state')} | Draft: {'oui' if pr_data.get('draft') else 'non'} | Mergeable: {pr_data.get('mergeable_state', 'unknown')}",
-        f"Branche: {pr_data.get('head_branch')} -> {pr_data.get('base_branch')}",
+        f"Status: {pr_data.get('state')} | Draft: {'yes' if pr_data.get('draft') else 'no'} | Mergeable: {pr_data.get('mergeable_state', 'unknown')}",
+        f"Branch: {pr_data.get('head_branch')} -> {pr_data.get('base_branch')}",
         f"URL: {pr_data.get('url')}",
         "",
         "Description:",
-        body.strip() or "Aucune description disponible.",
+        body.strip() or "No description available.",
     ]
 
     labels = pr_data.get("labels") or []
