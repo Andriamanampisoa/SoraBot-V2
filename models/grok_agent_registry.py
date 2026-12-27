@@ -107,8 +107,8 @@ class GrokAgentRegistry:
             return partial.pop()
         return None
 
-    def resolve(self, alias_or_id: str, *, gateway: GrokBotGatewayClient | None = None) -> Optional[str]:
-        """Resolve a reference against registered agents only (``gateway`` is ignored)."""
+    def resolve(self, alias_or_id: str) -> Optional[str]:
+        """Resolve a reference against registered agents only."""
         return self.get_agent_id(alias_or_id)
 
     def set_alias(self, alias: str, agent_id: str, *, name: str | None = None) -> dict[str, str]:
