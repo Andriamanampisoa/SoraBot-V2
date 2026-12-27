@@ -7,16 +7,40 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import logging
 import os
 import time
 import urllib.error
 import urllib.request
 from typing import Any, Optional
+from urllib.parse import urlparse
+
+logger = logging.getLogger("sorabot.grok")
+
+# Upper bound for a prompt sent to an agent (characters).
+MAX_PROMPT_LENGTH = 4000
+# Time allowed for the agent to start working after a prompt is accepted.
+START_GRACE_SECONDS = 10.0
 
 
 class GrokBotGatewayError(RuntimeError):
-    """Raised when the Grok Bot gateway is unreachable or rejects a request."""
+    """
+    Raised when the Grok Bot gateway is unreachable or rejects a request.
+
+    The message is safe to show in Discord; details are logged server-side.
+    """
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so the Authorization header is never forwarded elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler)
 
 
 class GrokBotGatewayClient:
@@ -40,6 +64,11 @@ class GrokBotGatewayClient:
             or os.getenv("SAND_GATEWAY_URL")
             or ""
         ).strip().rstrip("/")
+        parsed = urlparse(raw_url) if raw_url else None
+        self.url_error: str | None = None
+        if parsed is not None and (parsed.scheme not in {"http", "https"} or not parsed.netloc):
+            self.url_error = "GROKBOT_GATEWAY_URL must be an http:// or https:// URL."
+            raw_url = ""
         self.base_url = raw_url
         self.token = (
             token
@@ -55,14 +84,16 @@ class GrokBotGatewayClient:
     def health(self) -> dict[str, Any]:
         """Unauthenticated GET /health."""
         if not self.base_url:
-            raise GrokBotGatewayError("GROKBOT_GATEWAY_URL is not set.")
-        return self._request_json("GET", "/health", auth=False)
+            raise GrokBotGatewayError(self.url_error or "GROKBOT_GATEWAY_URL is not set.")
+        result = self._request_json("GET", "/health", auth=False)
+        return result if isinstance(result, dict) else {"raw": result}
 
     def command(self, name: str, body: dict[str, Any] | None = None) -> Any:
         """Authenticated POST /api/<name>."""
         if not self.is_configured():
             raise GrokBotGatewayError(
-                "Grok Bot gateway is not configured. "
+                self.url_error
+                or "Grok Bot gateway is not configured. "
                 "Set GROKBOT_GATEWAY_URL and GROKBOT_GATEWAY_TOKEN (Tailscale only)."
             )
         return self._request_json("POST", f"/api/{name}", body=body if body is not None else {})
@@ -78,6 +109,17 @@ class GrokBotGatewayClient:
                     return [item for item in value if isinstance(item, dict)]
         return []
 
+    def agent_exists(self, agent_id: str) -> bool:
+        """Return True when ``agent_id`` is present in the live roster."""
+        needle = (agent_id or "").strip().lower()
+        if not needle:
+            return False
+        for agent in self.list_agents():
+            for key in ("id", "agentId", "uuid"):
+                if str(agent.get(key) or "").strip().lower() == needle:
+                    return True
+        return False
+
     def send_prompt(
         self,
         *,
@@ -90,8 +132,9 @@ class GrokBotGatewayClient:
         """
         Send a prompt to an agent. Host returns ``{accepted: true}``.
 
-        When ``wait`` is True, poll ``listAgents`` until the agent is idle
-        and attach a best-effort ``reply`` from transcript tail when available.
+        When ``wait`` is True, wait for the agent to start then go idle, and
+        attach a best-effort ``reply`` only if the transcript tail changed
+        after the prompt was sent (never a stale previous answer).
         """
         agent_id = (agent_id or "").strip()
         prompt = (prompt or "").strip()
@@ -99,6 +142,10 @@ class GrokBotGatewayClient:
             raise GrokBotGatewayError("agent_id is required.")
         if not prompt:
             raise GrokBotGatewayError("prompt is required.")
+        if len(prompt) > MAX_PROMPT_LENGTH:
+            raise GrokBotGatewayError(f"prompt is too long (max {MAX_PROMPT_LENGTH} characters).")
+
+        before = self._best_effort_reply(agent_id) if wait else None
 
         acceptance = self.command(
             "sendPrompt",
@@ -120,6 +167,8 @@ class GrokBotGatewayClient:
             poll_interval=poll_interval,
         )
         reply = self._best_effort_reply(agent_id)
+        if reply is not None and reply == before:
+            reply = None
         return {
             "accepted": bool(acceptance.get("accepted", True)),
             "agent_id": agent_id,
@@ -134,15 +183,26 @@ class GrokBotGatewayClient:
         *,
         timeout: float = 120.0,
         poll_interval: float = 2.0,
+        start_grace: float = START_GRACE_SECONDS,
     ) -> bool:
-        deadline = time.monotonic() + max(timeout, 1.0)
+        """
+        Return True once the agent has been seen running and is idle again.
+
+        If the agent is never seen running within ``start_grace`` seconds, it
+        is treated as already done (fast task); the caller compares transcript
+        snapshots so a stale reply is never returned.
+        """
+        start = time.monotonic()
+        deadline = start + max(timeout, 1.0)
+        seen_running = False
         while time.monotonic() < deadline:
             agent = self._find_agent(agent_id)
-            if agent is None:
-                time.sleep(poll_interval)
-                continue
-            if not self._agent_is_running(agent):
-                return True
+            if agent is not None:
+                running = self._agent_is_running(agent)
+                if running:
+                    seen_running = True
+                elif seen_running or time.monotonic() - start >= start_grace:
+                    return True
             time.sleep(poll_interval)
         return False
 
@@ -153,9 +213,6 @@ class GrokBotGatewayClient:
                 value = str(agent.get(key) or "").strip().lower()
                 if value and value == needle:
                     return agent
-            name = str(agent.get("name") or "").strip().lower()
-            if name and name == needle:
-                return agent
         return None
 
     @staticmethod
@@ -216,17 +273,31 @@ class GrokBotGatewayClient:
                 raise GrokBotGatewayError("GROKBOT_GATEWAY_TOKEN is not set.")
             headers["Authorization"] = f"Bearer {self.token}"
 
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            request = urllib.request.Request(url, data=data, headers=headers, method=method)
+            with _OPENER.open(request, timeout=self.timeout) as response:
                 raw = response.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-            raise GrokBotGatewayError(f"Gateway HTTP {exc.code} on {path}: {detail[:400]}") from exc
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:400] if exc.fp else ""
+            except Exception:
+                pass
+            logger.warning("Grok gateway HTTP %s on %s: %s", exc.code, path, detail)
+            if 300 <= exc.code < 400:
+                raise GrokBotGatewayError(
+                    f"Gateway returned a redirect on {path}; redirects are refused."
+                ) from exc
+            raise GrokBotGatewayError(f"Gateway HTTP {exc.code} on {path}.") from exc
         except urllib.error.URLError as exc:
-            raise GrokBotGatewayError(f"Gateway unreachable at {self.base_url}: {exc.reason}") from exc
+            logger.warning("Grok gateway unreachable (%s): %s", path, exc.reason)
+            raise GrokBotGatewayError("Gateway unreachable.") from exc
         except TimeoutError as exc:
-            raise GrokBotGatewayError(f"Gateway timeout talking to {self.base_url}") from exc
+            logger.warning("Grok gateway timeout on %s", path)
+            raise GrokBotGatewayError("Gateway timeout.") from exc
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            logger.warning("Grok gateway error on %s: %r", path, exc)
+            raise GrokBotGatewayError("Gateway communication error.") from exc
 
         if not raw.strip():
             return {}
