@@ -76,4 +76,4 @@ class LLMClient:
             return response.choices[0].message.content
 
         except Exception as e:
-            return f"Erreur LLM: {str(e)}"
+            return f"LLM error: {str(e)}"

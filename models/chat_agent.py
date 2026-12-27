@@ -38,6 +38,8 @@ from models.discord_event_tools import (
     normalize_event_payload,
     search_web,
 )
+from models.grok_agent_registry import GrokAgentRegistry
+from models.grokbot_gateway import GrokBotGatewayClient, GrokBotGatewayError
 
 class AgentState(TypedDict, total=False):
     message: str
@@ -56,6 +58,7 @@ class AgentState(TypedDict, total=False):
     target_pr_title: str
     event_draft: dict
     pending_discord_event: dict
+    grok_draft: dict
     repository_snapshot: str
     github_branch: Optional[str]
     github_pr_url: Optional[str]
@@ -71,6 +74,8 @@ SELF_AWARENESS_INSTRUCTIONS = (
     "Ne prétends pas voir ou faire des choses hors de ce contexte et de tes capacités réelles. "
     "Tu peux créer des événements Discord planifiés (Scheduled Events) quand on te le demande: "
     "événements externes avec lieu, ou vocaux/stage si un salon est précisé. "
+    "Tu peux aussi déléguer une tâche à un agent Grok Bot enregistré "
+    "(demande confirmation avant d'envoyer la tâche). "
     "Si des informations manquent, pose des questions précises avant de créer."
 )
 
@@ -78,6 +83,13 @@ EVENT_REQUEST_TYPES = {
     "create_discord_event",
     "research_event",
     "confirm_discord_event",
+}
+
+GROK_REQUEST_TYPES = {
+    "delegate_grok_bot",
+    "confirm_grok_delegation",
+    "list_grok_agents",
+    "grok_status",
 }
 
 class DiscordChatAgent:
@@ -88,6 +100,7 @@ class DiscordChatAgent:
         self.llm_client = llm_client
         self.repo_root = Path(__file__).resolve().parents[1]
         self.memory = ConversationMemory(memory_dir=self.repo_root / "conversation_memory")
+        self.grok_registry = GrokAgentRegistry()
         self.workflow = self._build_workflow()
 
     def _chat_with_llm(self, llm_prompt, temperature=0.2, api_key: str | None = None):
@@ -100,7 +113,7 @@ class DiscordChatAgent:
                 return client.chat(llm_prompt, temperature=temperature)
             return self.llm_client.chat(llm_prompt, temperature=temperature)
         except Exception as exc:
-            return f"Erreur LLM: {exc}"
+            return f"LLM error: {exc}"
 
     def _build_workflow(self):
         """
@@ -154,6 +167,7 @@ class DiscordChatAgent:
             "execution_log": "",
             "event_draft": {},
             "pending_discord_event": {},
+            "grok_draft": {},
         }
         result = self.workflow.invoke(state)
         response = result.get("response", "")
@@ -178,6 +192,7 @@ class DiscordChatAgent:
         )
         request_type = llm_intent.get("request_type")
         event_draft = normalize_event_payload(llm_intent.get("event") or {})
+        grok_draft = self._normalize_grok_draft(llm_intent.get("grok") or {})
 
         if not request_type:
             lowered = message.lower()
@@ -214,6 +229,23 @@ class DiscordChatAgent:
                     "a quelle date",
                 ]
             )
+            wants_grok_delegate = any(
+                keyword in lowered
+                for keyword in [
+                    "demande à mon agent",
+                    "demande a mon agent",
+                    "demande à l'agent",
+                    "demande a l'agent",
+                    "délègue à",
+                    "delegue a",
+                    "dis à grok",
+                    "dis a grok",
+                    "agent grok",
+                    "grok bot",
+                    "envoie ça à",
+                    "envoie ca a",
+                ]
+            )
             if wants_event_create and wants_event_research:
                 request_type = "create_discord_event"
                 event_draft = normalize_event_payload({**event_draft, "needs_research": True})
@@ -221,8 +253,16 @@ class DiscordChatAgent:
                 request_type = "create_discord_event"
             elif wants_event_research:
                 request_type = "research_event"
+            elif wants_grok_delegate:
+                request_type = "delegate_grok_bot"
+            elif any(keyword in lowered for keyword in ["agents grok", "liste grok", "mes agents grok", "list grok"]):
+                request_type = "list_grok_agents"
+            elif any(keyword in lowered for keyword in ["statut grok", "status grok", "gateway grok"]):
+                request_type = "grok_status"
             elif any(keyword in lowered for keyword in ["oui", "ok", "confirme", "vas-y", "crée-le", "cree-le", "go"]):
-                if self._history_mentions_event_proposal(conversation_history):
+                if self._history_mentions_grok_proposal(conversation_history):
+                    request_type = "confirm_grok_delegation"
+                elif self._history_mentions_event_proposal(conversation_history):
                     request_type = "confirm_discord_event"
             elif any(keyword in lowered for keyword in ["créer pr", "pull request", "merge request", "ouvrir une pr"]):
                 request_type = "create_pr"
@@ -242,6 +282,12 @@ class DiscordChatAgent:
                 request_type = "merge_conflict"
             else:
                 request_type = "general_assistance"
+
+        # If the LLM returned a Grok confirmation, keep that request type.
+        if request_type == "confirm_grok_delegation":
+            grok_draft = {**grok_draft, "confirmed": True}
+        elif request_type == "delegate_grok_bot":
+            grok_draft = {**grok_draft, "confirmed": False}
 
         target_owner = llm_intent.get("target_owner")
         target_repo = llm_intent.get("target_repo")
@@ -270,6 +316,7 @@ class DiscordChatAgent:
             "target_pr_numbers": target_pr_numbers,
             "target_pr_title": target_pr_title,
             "event_draft": event_draft,
+            "grok_draft": grok_draft,
         }
 
     def _history_mentions_event_proposal(self, conversation_history: list[dict]) -> bool:
@@ -295,6 +342,44 @@ class DiscordChatAgent:
             ):
                 return True
         return False
+
+    def _history_mentions_grok_proposal(self, conversation_history: list[dict]) -> bool:
+        """
+        Detect whether recent history contains a Grok delegation awaiting confirmation.
+        """
+        for msg in reversed(conversation_history[-6:]):
+            content = (msg.get("content") or "").lower()
+            if msg.get("role") not in ("assistant", "bot"):
+                continue
+            if any(
+                marker in content
+                for marker in (
+                    "délégation grok",
+                    "delegation grok",
+                    "agent grok proposé",
+                    "agent grok propose",
+                    "envoyer cette tâche",
+                    "envoyer cette tache",
+                    "confirmer la délégation",
+                    "confirmer la delegation",
+                )
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _normalize_grok_draft(payload: dict | None) -> dict:
+        """Normalize a free-form Grok delegation payload into a stable schema."""
+        if not isinstance(payload, dict):
+            return {}
+        agent = (payload.get("agent") or payload.get("alias") or "").strip() or None
+        prompt = (payload.get("prompt") or payload.get("task") or "").strip() or None
+        return {
+            "agent": agent,
+            "prompt": prompt,
+            "wait": bool(payload.get("wait")),
+            "confirmed": bool(payload.get("confirmed")),
+        }
 
     def _collect_context(self, state: AgentState) -> AgentState:
         """
@@ -507,7 +592,7 @@ class DiscordChatAgent:
         if not pr_result["success"]:
             return f"Error reading pull request #{pr_number}: {pr_result.get('error', 'Unknown')}"
 
-        body = pr_result.get("body") or "Aucune description disponible."
+        body = pr_result.get("body") or "No description available."
         return format_pr_description(pr_result, body)
 
     def _describe_pull_request_by_branch(self, github_tools: GitHubTools, branch_hint: str) -> str:
@@ -521,7 +606,7 @@ class DiscordChatAgent:
         pr_data = pr_result.get("pull_request")
         if not pr_data:
             return f"No pull request found for branch `{branch_hint}`."
-        return format_pr_description(pr_data, pr_data.get("body") or "Aucune description disponible.")
+        return format_pr_description(pr_data, pr_data.get("body") or "No description available.")
 
     def _describe_pull_request_by_title(self, github_tools: GitHubTools, parsed_pr_title: str) -> str:
         """
@@ -541,7 +626,7 @@ class DiscordChatAgent:
         )
         if not match:
             return f"No pull request found for title `{parsed_pr_title}`."
-        return format_pr_description(match, match.get("body") or "Aucune description disponible.")
+        return format_pr_description(match, match.get("body") or "No description available.")
 
     def _handle_merge_conflict_action(self, github_tools: GitHubTools) -> str:
         """
@@ -586,6 +671,9 @@ class DiscordChatAgent:
 
         if request_type in EVENT_REQUEST_TYPES:
             return self._execute_discord_event_action(state)
+
+        if request_type in GROK_REQUEST_TYPES:
+            return self._execute_grok_action(state)
 
         if request_type == "general_assistance":
             return {**state, "execution_log": "", "pending_discord_event": {}}
@@ -724,6 +812,134 @@ class DiscordChatAgent:
             "execution_log": execution_log,
         }
 
+    def _execute_grok_action(self, state: AgentState) -> AgentState:
+        """
+        List Grok agents, check gateway health, or delegate a task after confirmation.
+        """
+        request_type = state.get("request_type", "delegate_grok_bot")
+        grok_draft = self._normalize_grok_draft(state.get("grok_draft") or {})
+        api_key = state.get("api_key")
+        conversation_history = state.get("conversation_history", [])
+        gateway = GrokBotGatewayClient()
+
+        if request_type == "grok_status":
+            if not gateway.is_configured():
+                execution_log = (
+                    "Grok Bot gateway is not configured. "
+                    "Set GROKBOT_GATEWAY_URL and GROKBOT_GATEWAY_TOKEN (Tailscale only)."
+                )
+            else:
+                try:
+                    health = gateway.health()
+                    agents = gateway.list_agents()
+                    execution_log = (
+                        "Grok Bot gateway reachable.\n"
+                        f"Health: {health}\n"
+                        f"Live agents: {len(agents)}\n"
+                        f"{self.grok_registry.format_list()}"
+                    )
+                except GrokBotGatewayError as exc:
+                    execution_log = f"Grok Bot gateway error: {exc}"
+            return {**state, "grok_draft": grok_draft, "execution_log": execution_log}
+
+        if request_type == "list_grok_agents":
+            lines = [self.grok_registry.format_list()]
+            if gateway.is_configured():
+                try:
+                    live = gateway.list_agents()
+                    lines.append("\nLive gateway roster:")
+                    for agent in live[:25]:
+                        agent_id = agent.get("id") or agent.get("agentId") or "?"
+                        name = agent.get("name") or "(unnamed)"
+                        lines.append(f"- {name} (`{agent_id}`)")
+                except GrokBotGatewayError as exc:
+                    lines.append(f"\nGateway error: {exc}")
+            else:
+                lines.append("\nGateway not configured on this host.")
+            return {**state, "grok_draft": grok_draft, "execution_log": "\n".join(lines)}
+
+        if request_type == "confirm_grok_delegation":
+            history_draft = self._extract_grok_from_history(conversation_history, api_key=api_key)
+            grok_draft = self._normalize_grok_draft({**history_draft, **grok_draft, "confirmed": True})
+
+        agent_ref = grok_draft.get("agent")
+        prompt = grok_draft.get("prompt")
+        should_send = bool(
+            agent_ref
+            and prompt
+            and (request_type == "confirm_grok_delegation" or grok_draft.get("confirmed"))
+        )
+
+        if should_send:
+            if not gateway.is_configured():
+                execution_log = (
+                    "Cannot delegate: Grok Bot gateway is not configured "
+                    "(GROKBOT_GATEWAY_URL / GROKBOT_GATEWAY_TOKEN)."
+                )
+            else:
+                agent_id = self.grok_registry.resolve(agent_ref, gateway=gateway)
+                if not agent_id:
+                    execution_log = (
+                        f"Cannot resolve Grok agent `{agent_ref}`.\n"
+                        f"{self.grok_registry.format_list()}"
+                    )
+                else:
+                    try:
+                        result = gateway.send_prompt(
+                            agent_id=agent_id,
+                            prompt=prompt,
+                            wait=bool(grok_draft.get("wait")),
+                        )
+                        execution_log = (
+                            "Grok delegation sent.\n"
+                            f"Agent: {agent_ref} (`{agent_id}`)\n"
+                            f"Accepted: {result.get('accepted')}\n"
+                            f"Prompt:\n{prompt}"
+                        )
+                        if result.get("reply"):
+                            execution_log += f"\nReply:\n{result['reply']}"
+                    except GrokBotGatewayError as exc:
+                        execution_log = f"Grok delegation failed: {exc}"
+        elif agent_ref and prompt:
+            execution_log = (
+                "Grok delegation proposal ready, waiting for confirmation.\n"
+                f"Agent: {agent_ref}\n"
+                f"Prompt:\n{prompt}"
+            )
+        else:
+            execution_log = (
+                "Incomplete Grok delegation.\n"
+                f"Agent: {agent_ref or '(missing)'}\n"
+                f"Prompt: {prompt or '(missing)'}\n"
+                f"{self.grok_registry.format_list()}"
+            )
+
+        return {**state, "grok_draft": grok_draft, "execution_log": execution_log}
+
+    def _extract_grok_from_history(
+        self,
+        conversation_history: list[dict],
+        *,
+        api_key: Optional[str],
+    ) -> dict:
+        """
+        Recover a Grok delegation draft previously proposed in the conversation.
+        """
+        history_text = self._format_history_context(conversation_history) or "(vide)"
+        prompt = [
+            {
+                "role": "system",
+                "content": (
+                    "À partir de l'historique, reconstitue la délégation Grok Bot proposée. "
+                    "Réponds uniquement en JSON strict: "
+                    '{"agent":"string|null","prompt":"string|null","wait":false}.'
+                ),
+            },
+            {"role": "user", "content": history_text},
+        ]
+        response = self._chat_with_llm(prompt, temperature=0, api_key=api_key)
+        return parse_json_object((response or "").strip())
+
     def _extract_event_from_research(
         self,
         *,
@@ -823,6 +1039,7 @@ class DiscordChatAgent:
         environment_context = state.get("environment_context", "")
         event_draft = state.get("event_draft") or {}
         pending_event = state.get("pending_discord_event") or {}
+        grok_draft = state.get("grok_draft") or {}
 
         prompt = self._build_response_prompt(
             request_type=request_type,
@@ -835,6 +1052,7 @@ class DiscordChatAgent:
             environment_context=environment_context,
             event_draft=event_draft,
             pending_discord_event=pending_event,
+            grok_draft=grok_draft,
         )
 
         api_key = state.get("api_key")
@@ -999,6 +1217,58 @@ class DiscordChatAgent:
             },
         ]
 
+    def _build_grok_assistance_prompt(
+        self,
+        request_type: str,
+        message: str,
+        author_name: str,
+        channel_name: str,
+        execution_log: str,
+        grok_draft: dict,
+        conversation_history: list[dict] | None = None,
+        environment_context: str = "",
+    ) -> list[dict]:
+        if conversation_history is None:
+            conversation_history = []
+
+        waiting = (
+            request_type == "delegate_grok_bot"
+            and grok_draft.get("agent")
+            and grok_draft.get("prompt")
+            and not grok_draft.get("confirmed")
+            and "waiting for confirmation" in (execution_log or "").lower()
+        )
+        user_content = (
+            f"{self._format_history_context(conversation_history)}"
+            f"{self._format_environment_block(environment_context)}"
+            f"Auteur: {author_name}\n"
+            f"Canal: {channel_name}\n"
+            f"Type de demande: {request_type}\n"
+            f"Message: {message}\n\n"
+            f"Draft délégation Grok:\n"
+            f"- Agent: {grok_draft.get('agent') or '(missing)'}\n"
+            f"- Prompt: {grok_draft.get('prompt') or '(missing)'}\n"
+            f"- Confirmé: {'oui' if grok_draft.get('confirmed') else 'non'}\n"
+            f"En attente de confirmation: {'oui' if waiting else 'non'}\n\n"
+            f"Résultat exécution:\n{execution_log if execution_log else '(pas d\'action)'}"
+        )
+        return [
+            {
+                "role": "system",
+                "content": (
+                    "Tu es SoraBot, capable de déléguer des tâches à des agents Grok Bot. "
+                    "Réponds en français, clairement et brièvement. "
+                    "Si la délégation est complète mais non confirmée, présente-la sous le titre "
+                    "'Délégation Grok proposée' (agent + tâche) et demande confirmation. "
+                    "Si la tâche a déjà été envoyée, confirme-le sans inventer de réponse de l'agent "
+                    "sauf si le log d'exécution contient une reply. "
+                    "Si l'agent est inconnu, liste les aliases connus et demande lequel utiliser. "
+                    f"{SELF_AWARENESS_INSTRUCTIONS}"
+                ),
+            },
+            {"role": "user", "content": user_content},
+        ]
+
     def _build_response_prompt(
         self,
         request_type: str,
@@ -1011,6 +1281,7 @@ class DiscordChatAgent:
         environment_context: str = "",
         event_draft: dict | None = None,
         pending_discord_event: dict | None = None,
+        grok_draft: dict | None = None,
     ) -> list[dict]:
         """Build the final LLM prompt, keeping general chat, events, and GitHub replies distinct."""
         if conversation_history is None:
@@ -1034,6 +1305,18 @@ class DiscordChatAgent:
                 execution_log=execution_log,
                 event_draft=event_draft or {},
                 pending_discord_event=pending_discord_event or {},
+                conversation_history=conversation_history,
+                environment_context=environment_context,
+            )
+
+        if request_type in GROK_REQUEST_TYPES:
+            return self._build_grok_assistance_prompt(
+                request_type=request_type,
+                message=message,
+                author_name=author_name,
+                channel_name=channel_name,
+                execution_log=execution_log,
+                grok_draft=grok_draft or {},
                 conversation_history=conversation_history,
                 environment_context=environment_context,
             )
@@ -1080,11 +1363,11 @@ class DiscordChatAgent:
             {
                 "role": "system",
                 "content": (
-                    "Tu analyses une commande Discord pour SoraBot (GitHub + événements Discord). "
+                    "Tu analyses une commande Discord pour SoraBot (GitHub + événements Discord + Grok Bot). "
                     "Réponds uniquement en JSON strict, sans texte autour. "
                     "Schéma: "
                     "{"
-                    '"request_type": "create_pr|create_branch|list_open_prs|pr_status|pr_description|add_reviewer|bug_fix|merge_conflict|create_discord_event|research_event|confirm_discord_event|general_assistance", '
+                    '"request_type": "create_pr|create_branch|list_open_prs|pr_status|pr_description|add_reviewer|bug_fix|merge_conflict|create_discord_event|research_event|confirm_discord_event|delegate_grok_bot|confirm_grok_delegation|list_grok_agents|grok_status|general_assistance", '
                     '"target_owner": "string|null", '
                     '"target_repo": "string|null", '
                     '"target_branch": "string|null", '
@@ -1101,6 +1384,12 @@ class DiscordChatAgent:
                     '"needs_research":false,'
                     '"research_query":"string|null",'
                     '"confirmed":false'
+                    "}, "
+                    '"grok": {'
+                    '"agent":"alias ou UUID|null",'
+                    '"prompt":"tâche à envoyer à l\'agent|null",'
+                    '"wait":false,'
+                    '"confirmed":false'
                     "}"
                     "}. "
                     f"Horloge de référence (Europe/Paris): {now_label}. "
@@ -1108,7 +1397,7 @@ class DiscordChatAgent:
                     "- Si l'utilisateur veut créer un événement Discord planifié => create_discord_event. "
                     "- S'il demande seulement de trouver la date d'un événement réel => research_event. "
                     "- S'il demande de trouver la date ET de créer l'événement => create_discord_event avec needs_research=true (recherche puis proposition, création seulement après confirm_discord_event). "
-                    "- S'il confirme une proposition précédente (oui/ok/vas-y/crée-le) => confirm_discord_event. "
+                    "- S'il confirme une proposition d'événement précédente (oui/ok/vas-y/crée-le) => confirm_discord_event. "
                     "- Lieu physique => entity_type=external et renseigner location. "
                     "- Salon vocal/stage nommé (#meeting, etc.): entity_type=voice ou stage et "
                     "renseigne channel_id avec l'ID numérique du contexte environnement. "
@@ -1117,6 +1406,11 @@ class DiscordChatAgent:
                     "- Exemple: si aujourd'hui est le 10 août 2026 et l'utilisateur dit 'demain à 18h', "
                     "start_time doit être 2026-08-11T18:00:00+02:00 (ou le bon offset d'été/hiver). "
                     "- Ne jamais inventer une année ancienne (ex: 2023) ni une date déjà passée. "
+                    "Règles Grok Bot: "
+                    "- Demander à un agent Grok / déléguer une tâche => delegate_grok_bot avec grok.agent + grok.prompt. "
+                    "- Confirmer une délégation Grok proposée => confirm_grok_delegation. "
+                    "- Lister les agents Grok => list_grok_agents. "
+                    "- Statut gateway Grok => grok_status. "
                     "- Si une valeur est inconnue, mets null."
                 ),
             },
@@ -1128,7 +1422,7 @@ class DiscordChatAgent:
 
         response = self._chat_with_llm(prompt, temperature=0, api_key=api_key)
         cleaned = (response or "").strip()
-        if cleaned.startswith("Erreur LLM"):
+        if cleaned.startswith("LLM error"):
             return {}
 
         data = parse_json_object(cleaned)
@@ -1142,6 +1436,7 @@ class DiscordChatAgent:
             "target_pr_numbers": data.get("target_pr_numbers") or None,
             "target_pr_title": data.get("target_pr_title") or None,
             "event": data.get("event") if isinstance(data.get("event"), dict) else {},
+            "grok": data.get("grok") if isinstance(data.get("grok"), dict) else {},
         }
 
     def _generate_pr_metadata(self, pr_context: dict, state: AgentState) -> dict:
@@ -1275,9 +1570,9 @@ class DiscordChatAgent:
                     text=True,
                     check=False,
                 )
-                output = completed.stdout.strip() or completed.stderr.strip() or "Aucune sortie"
+                output = completed.stdout.strip() or completed.stderr.strip() or "No output"
             except Exception as exc:
-                output = f"Erreur git: {exc}"
+                output = f"Git error: {exc}"
 
             sections.append(f"$ {' '.join(command)}\n{output}")
 

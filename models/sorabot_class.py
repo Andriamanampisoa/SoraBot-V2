@@ -19,6 +19,8 @@ from easy_pil import Editor, load_image_async, Font
 from models.chat_agent import DiscordChatAgent
 from models.guild_config_store import GuildConfigStore
 from models.llm import LLMClient
+from models.grok_agent_registry import GrokAgentRegistry
+from models.mcp_server import SoraBotMCPServer, public_mcp_base_url
 from models.token_store import TokenStore
 from models.discord_event_tools import (
     format_now_for_prompt,
@@ -45,6 +47,7 @@ class Sorabot(commands.Bot):
         self.chat_agent = DiscordChatAgent(self.llm_client)
         self.token_store = TokenStore()
         self.config_store = GuildConfigStore()
+        self.mcp_server = SoraBotMCPServer(self)
         # channel_id -> how many times we have replied to a bot since the last human message
         self._bot_reply_streak: dict[int, int] = {}
 
@@ -53,6 +56,10 @@ class Sorabot(commands.Bot):
         Load all commands/cogs before on_ready is called.
         """
         await self.load_commands()
+        await self.mcp_server.start()
+        public_url = public_mcp_base_url()
+        if public_url:
+            print(f"MCP public URL (for Grok Bot connector): {public_url}/mcp")
 
     async def load_commands(self):
         """
@@ -302,6 +309,19 @@ class Sorabot(commands.Bot):
                 "Tu peux préparer des Scheduled Events Discord (externe avec lieu, vocal, ou stage). "
                 "La création réelle est effectuée par le bot si les infos sont complètes."
             )
+            lines.append("")
+            lines.append("=== Agents Grok Bot ===")
+            try:
+                aliases = GrokAgentRegistry().list_aliases()
+                if aliases:
+                    for alias, meta in sorted(aliases.items()):
+                        lines.append(
+                            f"- {alias} → {meta.get('agent_id')} ({meta.get('name') or alias})"
+                        )
+                else:
+                    lines.append("Aucun alias enregistré (voir /grok set-agent).")
+            except Exception:
+                lines.append("Registry Grok indisponible.")
 
         author = message.author
         lines.extend(

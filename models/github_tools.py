@@ -356,7 +356,7 @@ class GitHubTools:
                 "success": True,
                 "repo_full_name": f"{self.repo_owner}/{self.repo_name}",
                 "count": 0,
-                "message": "Aucune PR trouvée pour cette branche.",
+                "message": "No pull request found for this branch.",
                 "pull_request": None,
             }
         return {

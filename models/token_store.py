@@ -22,7 +22,7 @@ class TokenStore:
         self.store_dir = Path(store_dir)
         self.store_dir.mkdir(exist_ok=True)
         self.encryption = TokenEncryption()
-        self._cache = {}  # {user_id: token_data}
+        self._cache = {}  # user_id -> token payload
 
     def save_token(
         self,

@@ -1,0 +1,3 @@
+# Encrypted user tokens must never be committed.
+*
+!.gitignore

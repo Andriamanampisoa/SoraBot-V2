@@ -1,0 +1,4 @@
+# Guild config and Grok alias registry are local runtime data.
+*
+!.gitignore
+!.gitkeep

@@ -1,8 +1,8 @@
 ##
-## Filename: /home/utilisateur/Projects/SoraBot-V2/main.py
-## Path: /home/utilisateur/Projects/SoraBot-V2
-## Created Date: Monday, May 4th 2026, 11:07:48 am
-## Description: Main entry point for SoraBot. Loads environment variables and starts the bot.
+## SORABOT, 2026
+## main.py
+## File description:
+## Main entry point for SoraBot. Loads environment variables and starts the bot.
 ##
 
 import os
