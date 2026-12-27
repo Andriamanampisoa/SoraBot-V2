@@ -26,8 +26,9 @@ The bot exposes several slash commands and helper commands. Main commands includ
 - `/link-github` / `/unlink-github` / `/my-tokens` — user GitHub token management
 - `/grok status` — check Grok Bot gateway connectivity (Tailscale)
 - `/grok agents` — list registered Grok agent aliases
-- `/grok set-agent` — map an alias (e.g. `engineering`) to a Grok agent UUID
+- `/grok set-agent` — map an alias (e.g. `engineering`) to a Grok agent UUID (verified on the gateway)
 - `/grok remove-agent` / `/grok sync` — maintain the alias registry
+- All `/grok` commands are restricted to the bot owner and `GROK_ALLOWED_USER_IDS`
 - `/delete` / `/purge` / `/version` — moderation and info utilities
 
 Note: The exact command names and options are implemented in the `commands/` directory and may be extended.
@@ -56,6 +57,9 @@ ENCRYPTION_KEY=your-encryption-key
 TOKEN=your-discord-bot-token
 OPENROUTER_API_KEY=your-openrouter-key
 
+# Grok Bot access (bot owner is always allowed)
+# GROK_ALLOWED_USER_IDS=123456789012345678
+
 # Grok Bot bridge (Tailscale — never expose :1340 publicly)
 # GROKBOT_GATEWAY_URL=http://100.x.x.x:1340
 # GROKBOT_GATEWAY_TOKEN=from-host-gateway.json
@@ -64,8 +68,11 @@ OPENROUTER_API_KEY=your-openrouter-key
 # MCP_ENABLED=true
 # MCP_HOST=127.0.0.1
 # MCP_PORT=8765
-# MCP_AUTH_TOKEN=generate-a-long-random-token
+# MCP_AUTH_TOKEN=at-least-32-chars   # openssl rand -hex 32
 # MCP_PUBLIC_URL=https://your-domain.example
+# MCP_ALLOWED_GUILD_IDS=123456789012345678
+# MCP_GITHUB_TOKEN=dedicated-fine-grained-token
+# MCP_GITHUB_REPOS=owner/repo
 ```
 
 Recommended run (using `python-dotenv`):
@@ -83,7 +90,8 @@ export $(grep -v '^#' .env | xargs)
 python main.py
 ```
 
-See `.env.example` for the full variable list. `create_env.sh` writes a starter `.env` file.
+See `.env.example` for the full variable list. `create_env.sh` writes a starter `.env` file
+(permissions `600`; it refuses to overwrite an existing `.env` unless you pass `--force`).
 
 ## Grok Bot multi-agent bridge
 
@@ -91,12 +99,14 @@ SoraBot can work with [Grok Bot](https://docs.x.ai/grok-bot/overview) in both di
 
 ### Grok Bot → SoraBot (MCP)
 
-1. Set `MCP_ENABLED=true`, `MCP_AUTH_TOKEN`, and optionally `MCP_PUBLIC_URL`.
+1. Set `MCP_ENABLED=true`, `MCP_AUTH_TOKEN` (at least 32 characters), and optionally `MCP_PUBLIC_URL`.
+   Discord tools only act on `MCP_ALLOWED_GUILD_IDS`; GitHub tools need `MCP_GITHUB_TOKEN`
+   and the `MCP_GITHUB_REPOS` allowlist. Without them, those tools are disabled.
 2. Reverse-proxy HTTPS `/mcp` to `http://127.0.0.1:8765/mcp` (see `docs/nginx-mcp.conf.example`).
 3. In Grok Bot, add the connector:  
    `Add this MCP server: https://your-domain.example/mcp`  
    with header `Authorization: Bearer <MCP_AUTH_TOKEN>`.
-4. Tools available: `list_guilds`, `list_voice_channels`, `create_scheduled_event`, `send_forum_message`, `github_list_open_prs`, `github_create_branch`, `list_grok_agents`, `delegate_to_grok_agent`.
+4. Tools available: `list_guilds`, `list_voice_channels`, `create_scheduled_event`, `send_forum_message`, `github_list_open_prs`, `github_create_branch`, `list_grok_agents`, `delegate_to_grok_agent` (registered agents only).
 
 ### SoraBot → Grok Bot (gateway via Tailscale)
 
@@ -106,7 +116,7 @@ The Grok Bot desktop host exposes an **undocumented** local gateway (typically p
 2. Copy the token from the host `gateway.json` into `GROKBOT_GATEWAY_TOKEN`.
 3. Set `GROKBOT_GATEWAY_URL=http://<tailscale-hostname-or-ip>:1340`.
 4. Register aliases: `/grok sync` then `/grok set-agent alias:<name> agent_id:<uuid>`.
-5. In the bot-chat forum: *« demande à mon agent engineering de … »* → SoraBot proposes a **Délégation Grok**, then sends it after you confirm.
+5. In the bot-chat forum, an authorized user writes *« demande à mon agent engineering de … »* → SoraBot replies with a **Délégation Grok proposée** and **Confirmer / Annuler** buttons. Only the author can click them, once, within 10 minutes; nothing is sent before the click.
 
 Caveat: the gateway API can change after Grok Bot updates.
 

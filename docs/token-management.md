@@ -81,10 +81,27 @@ Each file stores encrypted tokens plus metadata (`created_at`, `last_used`, `sco
 
 ## Discord usage
 
-1. Create a GitHub personal access token with `repo` and `workflow` scopes.
+1. Create a **fine-grained** GitHub personal access token limited to the repositories
+   SoraBot needs, with only the permissions required (typically *Contents* and
+   *Pull requests*: read and write). Avoid classic tokens with the broad `repo` scope.
 2. Run `/link-github <token>` in Discord.
 3. Run `/my-tokens` to inspect metadata.
 4. Run `/unlink-github` to remove the token. SoraBot then falls back to `GITHUB_TOKEN` when set.
+
+## MCP GitHub tools (Grok Bot connector)
+
+The remote MCP server never uses linked user tokens. Its GitHub tools use a
+dedicated token and only act on allowlisted repositories:
+
+```dotenv
+MCP_GITHUB_TOKEN=github_pat_xxx          # dedicated fine-grained token
+MCP_GITHUB_REPOS=owner/repo,owner/other  # allowlist (required)
+MCP_GITHUB_BRANCH_PREFIX=grok/           # optional
+```
+
+Without both `MCP_GITHUB_TOKEN` and `MCP_GITHUB_REPOS`, the MCP GitHub tools are
+disabled. Branches are created through the GitHub API from each repository's
+default branch.
 
 ## Operational notes
 
@@ -92,6 +109,8 @@ Each file stores encrypted tokens plus metadata (`created_at`, `last_used`, `sco
 - Tokens are never logged or echoed back to Discord.
 - Decryption happens on demand for the current operation.
 - `user_tokens/*.json` is gitignored.
+- Token files are written atomically with `600` permissions; a corrupted file is
+  reported instead of being silently replaced.
 
 ## Next steps
 
