@@ -19,7 +19,10 @@ from easy_pil import Editor, load_image_async, Font
 from models.chat_agent import DiscordChatAgent
 from models.guild_config_store import GuildConfigStore
 from models.llm import LLMClient
-from models.grok_agent_registry import GrokAgentRegistry
+from models.grok_access import is_grok_authorized
+from models.grok_agent_registry import GrokAgentRegistry, GrokRegistryError
+from models.grok_delegation_view import GrokDelegationView
+from models.grok_proposals import GrokProposalStore
 from models.mcp_server import SoraBotMCPServer, public_mcp_base_url
 from models.token_store import TokenStore
 from models.discord_event_tools import (
@@ -48,6 +51,7 @@ class Sorabot(commands.Bot):
         self.token_store = TokenStore()
         self.config_store = GuildConfigStore()
         self.mcp_server = SoraBotMCPServer(self)
+        self.grok_proposals = GrokProposalStore()
         # channel_id -> how many times we have replied to a bot since the last human message
         self._bot_reply_streak: dict[int, int] = {}
 
@@ -60,6 +64,15 @@ class Sorabot(commands.Bot):
         public_url = public_mcp_base_url()
         if public_url:
             print(f"MCP public URL (for Grok Bot connector): {public_url}/mcp")
+
+    async def close(self):
+        """
+        Stop the embedded MCP server before closing the Discord connection.
+        """
+        try:
+            await self.mcp_server.stop()
+        finally:
+            await super().close()
 
     async def load_commands(self):
         """
@@ -229,9 +242,11 @@ class Sorabot(commands.Bot):
 
         return True
 
-    def _build_environment_context(self, message: discord.Message) -> str:
+    def _build_environment_context(self, message: discord.Message, grok_authorized: bool = False) -> str:
         """
         Build a compact description of the bot's identity and Discord surroundings for the LLM.
+
+        The Grok agent registry is only included for users allowed to use Grok features.
         """
         bot_user = self.user
         lines = [
@@ -309,6 +324,7 @@ class Sorabot(commands.Bot):
                 "Tu peux préparer des Scheduled Events Discord (externe avec lieu, vocal, ou stage). "
                 "La création réelle est effectuée par le bot si les infos sont complètes."
             )
+        if grok_authorized:
             lines.append("")
             lines.append("=== Agents Grok Bot ===")
             try:
@@ -320,7 +336,7 @@ class Sorabot(commands.Bot):
                         )
                 else:
                     lines.append("Aucun alias enregistré (voir /grok set-agent).")
-            except Exception:
+            except GrokRegistryError:
                 lines.append("Registry Grok indisponible.")
 
         author = message.author
@@ -486,7 +502,8 @@ class Sorabot(commands.Bot):
                 await self.process_commands(message)
             return
 
-        environment_context = self._build_environment_context(message)
+        grok_authorized = await is_grok_authorized(self, message.author)
+        environment_context = self._build_environment_context(message, grok_authorized=grok_authorized)
         conversation_id = f"thread:{channel.id}"
         prefixed_content = f"[{message.author.display_name}]: {message.content}"
 
@@ -500,19 +517,24 @@ class Sorabot(commands.Bot):
                 openrouter_key,
                 environment_context,
                 str(message.author.id),
+                grok_authorized,
             )
 
         if isinstance(agent_result, dict):
             response = agent_result.get("response") or ""
             pending_event = agent_result.get("pending_discord_event")
+            pending_grok = agent_result.get("pending_grok_delegation")
         else:
             response = agent_result or ""
             pending_event = None
+            pending_grok = None
 
         if response or pending_event:
             response = await self._append_event_creation_result(message, response, pending_event)
 
-        if response:
+        if pending_grok and grok_authorized:
+            await self._reply_with_grok_proposal(message, response, pending_grok)
+        elif response:
             await message.reply(response[:2000], mention_author=False)
             if message.author.bot:
                 self._bot_reply_streak[message.channel.id] = (
@@ -521,6 +543,40 @@ class Sorabot(commands.Bot):
 
         if not message.author.bot:
             await self.process_commands(message)
+
+    async def _reply_with_grok_proposal(
+        self,
+        message: discord.Message,
+        response: str,
+        pending: dict,
+    ) -> None:
+        """
+        Store the exact Grok delegation server-side and reply with Confirm/Cancel
+        buttons reserved to the author. Nothing is sent before the click.
+        """
+        proposal = self.grok_proposals.create(
+            author_id=message.author.id,
+            channel_id=message.channel.id,
+            agent_ref=str(pending.get("agent_ref") or pending.get("agent_id")),
+            agent_id=str(pending["agent_id"]),
+            prompt=str(pending["prompt"]),
+            wait=bool(pending.get("wait")),
+        )
+        view = GrokDelegationView(self, self.grok_proposals, proposal)
+        text = response or (
+            f"Délégation Grok proposée à **{proposal.agent_ref}**. "
+            "Cliquez sur Confirmer pour l'envoyer."
+        )
+        try:
+            view.message = await message.reply(
+                text[:2000],
+                view=view,
+                mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            self.grok_proposals.discard(proposal.proposal_id)
+            raise
 
     async def on_member_join(self, member):
         """

@@ -38,8 +38,8 @@ from models.discord_event_tools import (
     normalize_event_payload,
     search_web,
 )
-from models.grok_agent_registry import GrokAgentRegistry
-from models.grokbot_gateway import GrokBotGatewayClient, GrokBotGatewayError
+from models.grok_agent_registry import GrokAgentRegistry, GrokRegistryError
+from models.grokbot_gateway import MAX_PROMPT_LENGTH, GrokBotGatewayClient, GrokBotGatewayError
 
 class AgentState(TypedDict, total=False):
     message: str
@@ -59,6 +59,9 @@ class AgentState(TypedDict, total=False):
     event_draft: dict
     pending_discord_event: dict
     grok_draft: dict
+    grok_authorized: bool
+    pending_grok_delegation: dict
+    response_override: str
     repository_snapshot: str
     github_branch: Optional[str]
     github_pr_url: Optional[str]
@@ -75,7 +78,7 @@ SELF_AWARENESS_INSTRUCTIONS = (
     "Tu peux créer des événements Discord planifiés (Scheduled Events) quand on te le demande: "
     "événements externes avec lieu, ou vocaux/stage si un salon est précisé. "
     "Tu peux aussi déléguer une tâche à un agent Grok Bot enregistré "
-    "(demande confirmation avant d'envoyer la tâche). "
+    "(la tâche n'est envoyée qu'après un clic sur le bouton Confirmer affiché sous ta proposition). "
     "Si des informations manquent, pose des questions précises avant de créer."
 )
 
@@ -91,6 +94,10 @@ GROK_REQUEST_TYPES = {
     "list_grok_agents",
     "grok_status",
 }
+
+GROK_UNAUTHORIZED_MESSAGE = (
+    "Les fonctions Grok Bot sont réservées aux personnes autorisées par le propriétaire du bot."
+)
 
 class DiscordChatAgent:
     """
@@ -140,6 +147,7 @@ class DiscordChatAgent:
         api_key: Optional[str] = None,
         environment_context: Optional[str] = None,
         discord_user_id: Optional[str] = None,
+        grok_authorized: bool = False,
     ) -> dict:
         """
         Main entry point to handle an incoming message.
@@ -150,6 +158,10 @@ class DiscordChatAgent:
         Returns a dict with:
         - response: text reply for Discord
         - pending_discord_event: optional payload for the bot to create a scheduled event
+        - pending_grok_delegation: optional Grok delegation the bot must present with
+          confirmation buttons (the agent never sends a delegation itself)
+
+        ``grok_authorized`` must be computed by the caller (bot owner or allowlisted user).
         """
         if not user_id:
             user_id = author_name
@@ -168,14 +180,18 @@ class DiscordChatAgent:
             "event_draft": {},
             "pending_discord_event": {},
             "grok_draft": {},
+            "grok_authorized": bool(grok_authorized),
+            "pending_grok_delegation": {},
         }
         result = self.workflow.invoke(state)
         response = result.get("response", "")
         pending_event = result.get("pending_discord_event") or {}
+        pending_grok = result.get("pending_grok_delegation") or {}
         self.memory.add_exchange(user_id, message.strip(), response)
         return {
             "response": response,
             "pending_discord_event": pending_event if pending_event else None,
+            "pending_grok_delegation": pending_grok if pending_grok else None,
         }
 
     def _classify_request(self, state: AgentState) -> AgentState:
@@ -372,14 +388,18 @@ class DiscordChatAgent:
         """Normalize a free-form Grok delegation payload into a stable schema."""
         if not isinstance(payload, dict):
             return {}
-        agent = (payload.get("agent") or payload.get("alias") or "").strip() or None
-        prompt = (payload.get("prompt") or payload.get("task") or "").strip() or None
-        return {
-            "agent": agent,
-            "prompt": prompt,
-            "wait": bool(payload.get("wait")),
-            "confirmed": bool(payload.get("confirmed")),
-        }
+        result: dict = {}
+        agent = payload.get("agent") or payload.get("alias")
+        prompt = payload.get("prompt") or payload.get("task")
+        if isinstance(agent, str) and agent.strip():
+            result["agent"] = agent.strip()
+        if isinstance(prompt, str) and prompt.strip():
+            result["prompt"] = prompt.strip()
+        if isinstance(payload.get("wait"), bool):
+            result["wait"] = payload["wait"]
+        if isinstance(payload.get("confirmed"), bool):
+            result["confirmed"] = payload["confirmed"]
+        return result
 
     def _collect_context(self, state: AgentState) -> AgentState:
         """
@@ -814,13 +834,28 @@ class DiscordChatAgent:
 
     def _execute_grok_action(self, state: AgentState) -> AgentState:
         """
-        List Grok agents, check gateway health, or delegate a task after confirmation.
+        List Grok agents, check gateway health, or prepare a delegation proposal.
+
+        This method never sends a task: a proposal is returned in
+        ``pending_grok_delegation`` and the bot sends it only after the author
+        clicks the Confirm button.
         """
+        if not state.get("grok_authorized"):
+            return {
+                **state,
+                "grok_draft": {},
+                "pending_grok_delegation": {},
+                "response_override": GROK_UNAUTHORIZED_MESSAGE,
+            }
+
         request_type = state.get("request_type", "delegate_grok_bot")
         grok_draft = self._normalize_grok_draft(state.get("grok_draft") or {})
-        api_key = state.get("api_key")
-        conversation_history = state.get("conversation_history", [])
         gateway = GrokBotGatewayClient()
+
+        try:
+            registry_list = self.grok_registry.format_list()
+        except GrokRegistryError as exc:
+            return {**state, "grok_draft": grok_draft, "execution_log": f"Grok registry error: {exc}"}
 
         if request_type == "grok_status":
             if not gateway.is_configured():
@@ -830,27 +865,26 @@ class DiscordChatAgent:
                 )
             else:
                 try:
-                    health = gateway.health()
+                    gateway.health()
                     agents = gateway.list_agents()
                     execution_log = (
                         "Grok Bot gateway reachable.\n"
-                        f"Health: {health}\n"
                         f"Live agents: {len(agents)}\n"
-                        f"{self.grok_registry.format_list()}"
+                        f"{registry_list}"
                     )
                 except GrokBotGatewayError as exc:
                     execution_log = f"Grok Bot gateway error: {exc}"
             return {**state, "grok_draft": grok_draft, "execution_log": execution_log}
 
         if request_type == "list_grok_agents":
-            lines = [self.grok_registry.format_list()]
+            lines = [registry_list]
             if gateway.is_configured():
                 try:
                     live = gateway.list_agents()
                     lines.append("\nLive gateway roster:")
                     for agent in live[:25]:
                         agent_id = agent.get("id") or agent.get("agentId") or "?"
-                        name = agent.get("name") or "(unnamed)"
+                        name = str(agent.get("name") or "(unnamed)")[:80]
                         lines.append(f"- {name} (`{agent_id}`)")
                 except GrokBotGatewayError as exc:
                     lines.append(f"\nGateway error: {exc}")
@@ -859,86 +893,66 @@ class DiscordChatAgent:
             return {**state, "grok_draft": grok_draft, "execution_log": "\n".join(lines)}
 
         if request_type == "confirm_grok_delegation":
-            history_draft = self._extract_grok_from_history(conversation_history, api_key=api_key)
-            grok_draft = self._normalize_grok_draft({**history_draft, **grok_draft, "confirmed": True})
+            execution_log = (
+                "Nothing was sent. Text confirmations are not accepted for Grok delegations: "
+                "the author must click the Confirm button under the proposal "
+                "(it expires after 10 minutes). If it expired, ask again."
+            )
+            return {**state, "grok_draft": grok_draft, "execution_log": execution_log}
 
         agent_ref = grok_draft.get("agent")
         prompt = grok_draft.get("prompt")
-        should_send = bool(
-            agent_ref
-            and prompt
-            and (request_type == "confirm_grok_delegation" or grok_draft.get("confirmed"))
-        )
+        pending: dict = {}
 
-        if should_send:
-            if not gateway.is_configured():
-                execution_log = (
-                    "Cannot delegate: Grok Bot gateway is not configured "
-                    "(GROKBOT_GATEWAY_URL / GROKBOT_GATEWAY_TOKEN)."
-                )
-            else:
-                agent_id = self.grok_registry.resolve(agent_ref, gateway=gateway)
-                if not agent_id:
-                    execution_log = (
-                        f"Cannot resolve Grok agent `{agent_ref}`.\n"
-                        f"{self.grok_registry.format_list()}"
-                    )
-                else:
-                    try:
-                        result = gateway.send_prompt(
-                            agent_id=agent_id,
-                            prompt=prompt,
-                            wait=bool(grok_draft.get("wait")),
-                        )
-                        execution_log = (
-                            "Grok delegation sent.\n"
-                            f"Agent: {agent_ref} (`{agent_id}`)\n"
-                            f"Accepted: {result.get('accepted')}\n"
-                            f"Prompt:\n{prompt}"
-                        )
-                        if result.get("reply"):
-                            execution_log += f"\nReply:\n{result['reply']}"
-                    except GrokBotGatewayError as exc:
-                        execution_log = f"Grok delegation failed: {exc}"
-        elif agent_ref and prompt:
-            execution_log = (
-                "Grok delegation proposal ready, waiting for confirmation.\n"
-                f"Agent: {agent_ref}\n"
-                f"Prompt:\n{prompt}"
-            )
-        else:
+        if not agent_ref or not prompt:
             execution_log = (
                 "Incomplete Grok delegation.\n"
                 f"Agent: {agent_ref or '(missing)'}\n"
                 f"Prompt: {prompt or '(missing)'}\n"
-                f"{self.grok_registry.format_list()}"
+                f"{registry_list}"
             )
+        elif len(prompt) > MAX_PROMPT_LENGTH:
+            execution_log = (
+                f"The task is too long ({len(prompt)} characters, max {MAX_PROMPT_LENGTH}). "
+                "Ask the user to shorten it."
+            )
+        elif not gateway.is_configured():
+            execution_log = (
+                "Cannot delegate: Grok Bot gateway is not configured "
+                "(GROKBOT_GATEWAY_URL / GROKBOT_GATEWAY_TOKEN)."
+            )
+        else:
+            try:
+                agent_id = self.grok_registry.resolve(agent_ref)
+            except GrokRegistryError as exc:
+                agent_id = None
+                registry_list = f"Grok registry error: {exc}"
+            if not agent_id:
+                execution_log = (
+                    f"`{agent_ref}` is not a registered Grok agent (or matches several).\n"
+                    f"{registry_list}"
+                )
+            else:
+                pending = {
+                    "agent_ref": agent_ref,
+                    "agent_id": agent_id,
+                    "prompt": prompt,
+                    "wait": bool(grok_draft.get("wait", False)),
+                }
+                execution_log = (
+                    "Grok delegation proposal ready. NOTHING HAS BEEN SENT YET.\n"
+                    f"Agent: {agent_ref} (`{agent_id}`)\n"
+                    f"Prompt:\n{prompt}\n"
+                    "The bot will show Confirm / Cancel buttons under this reply; "
+                    "only the author can use them, within 10 minutes."
+                )
 
-        return {**state, "grok_draft": grok_draft, "execution_log": execution_log}
-
-    def _extract_grok_from_history(
-        self,
-        conversation_history: list[dict],
-        *,
-        api_key: Optional[str],
-    ) -> dict:
-        """
-        Recover a Grok delegation draft previously proposed in the conversation.
-        """
-        history_text = self._format_history_context(conversation_history) or "(vide)"
-        prompt = [
-            {
-                "role": "system",
-                "content": (
-                    "À partir de l'historique, reconstitue la délégation Grok Bot proposée. "
-                    "Réponds uniquement en JSON strict: "
-                    '{"agent":"string|null","prompt":"string|null","wait":false}.'
-                ),
-            },
-            {"role": "user", "content": history_text},
-        ]
-        response = self._chat_with_llm(prompt, temperature=0, api_key=api_key)
-        return parse_json_object((response or "").strip())
+        return {
+            **state,
+            "grok_draft": grok_draft,
+            "pending_grok_delegation": pending,
+            "execution_log": execution_log,
+        }
 
     def _extract_event_from_research(
         self,
@@ -1040,6 +1054,10 @@ class DiscordChatAgent:
         event_draft = state.get("event_draft") or {}
         pending_event = state.get("pending_discord_event") or {}
         grok_draft = state.get("grok_draft") or {}
+        pending_grok = state.get("pending_grok_delegation") or {}
+
+        if state.get("response_override"):
+            return {**state, "response": state["response_override"]}
 
         prompt = self._build_response_prompt(
             request_type=request_type,
@@ -1053,6 +1071,7 @@ class DiscordChatAgent:
             event_draft=event_draft,
             pending_discord_event=pending_event,
             grok_draft=grok_draft,
+            pending_grok_delegation=pending_grok,
         )
 
         api_key = state.get("api_key")
@@ -1227,17 +1246,12 @@ class DiscordChatAgent:
         grok_draft: dict,
         conversation_history: list[dict] | None = None,
         environment_context: str = "",
+        pending_grok_delegation: dict | None = None,
     ) -> list[dict]:
         if conversation_history is None:
             conversation_history = []
 
-        waiting = (
-            request_type == "delegate_grok_bot"
-            and grok_draft.get("agent")
-            and grok_draft.get("prompt")
-            and not grok_draft.get("confirmed")
-            and "waiting for confirmation" in (execution_log or "").lower()
-        )
+        waiting = bool(pending_grok_delegation)
         user_content = (
             f"{self._format_history_context(conversation_history)}"
             f"{self._format_environment_block(environment_context)}"
@@ -1248,20 +1262,20 @@ class DiscordChatAgent:
             f"Draft délégation Grok:\n"
             f"- Agent: {grok_draft.get('agent') or '(missing)'}\n"
             f"- Prompt: {grok_draft.get('prompt') or '(missing)'}\n"
-            f"- Confirmé: {'oui' if grok_draft.get('confirmed') else 'non'}\n"
-            f"En attente de confirmation: {'oui' if waiting else 'non'}\n\n"
+            f"Proposition affichée avec boutons Confirmer / Annuler: {'oui' if waiting else 'non'}\n\n"
             f"Résultat exécution:\n{execution_log if execution_log else '(pas d\'action)'}"
         )
         return [
             {
                 "role": "system",
                 "content": (
-                    "Tu es SoraBot, capable de déléguer des tâches à des agents Grok Bot. "
+                    "Tu es SoraBot, capable de préparer des délégations de tâches à des agents Grok Bot. "
                     "Réponds en français, clairement et brièvement. "
-                    "Si la délégation est complète mais non confirmée, présente-la sous le titre "
-                    "'Délégation Grok proposée' (agent + tâche) et demande confirmation. "
-                    "Si la tâche a déjà été envoyée, confirme-le sans inventer de réponse de l'agent "
-                    "sauf si le log d'exécution contient une reply. "
+                    "Si une proposition est affichée avec boutons, présente-la sous le titre "
+                    "'Délégation Grok proposée' (agent + tâche) et indique que l'auteur doit cliquer "
+                    "sur le bouton Confirmer sous ce message (valable 10 minutes). "
+                    "Ne demande jamais de confirmer par écrit et n'affirme jamais qu'une tâche a été "
+                    "envoyée : l'envoi n'a lieu qu'après le clic. "
                     "Si l'agent est inconnu, liste les aliases connus et demande lequel utiliser. "
                     f"{SELF_AWARENESS_INSTRUCTIONS}"
                 ),
@@ -1282,6 +1296,7 @@ class DiscordChatAgent:
         event_draft: dict | None = None,
         pending_discord_event: dict | None = None,
         grok_draft: dict | None = None,
+        pending_grok_delegation: dict | None = None,
     ) -> list[dict]:
         """Build the final LLM prompt, keeping general chat, events, and GitHub replies distinct."""
         if conversation_history is None:
@@ -1319,6 +1334,7 @@ class DiscordChatAgent:
                 grok_draft=grok_draft or {},
                 conversation_history=conversation_history,
                 environment_context=environment_context,
+                pending_grok_delegation=pending_grok_delegation or {},
             )
 
         return self._build_github_assistance_prompt(
